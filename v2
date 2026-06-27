@@ -1,0 +1,1487 @@
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+import os
+import json
+import shutil
+import threading
+import time
+import logging
+import random
+import sys
+from pathlib import Path
+
+try:
+    import pygame
+    PYGAME_AVAILABLE = True
+except ImportError:
+    PYGAME_AVAILABLE = False
+
+try:
+    from mutagen.mp3 import MP3
+    from mutagen.id3 import ID3, APIC, TIT2, TPE1, TALB, TDRC
+    from mutagen import MutagenError
+    MUTAGEN_AVAILABLE = True
+except ImportError:
+    MUTAGEN_AVAILABLE = False
+
+BASE_DIR     = Path(os.path.dirname(os.path.abspath(__file__)))
+MUSIC_DIR    = BASE_DIR / "music"
+PLAYLIST_DIR = BASE_DIR / "playlists"
+ASSETS_DIR   = BASE_DIR / "assets"
+SETTINGS_FILE = BASE_DIR / "settings.json"
+LIBRARY_FILE  = BASE_DIR / "library.json"
+LOG_FILE      = BASE_DIR / "music_player.log"
+logging.basicConfig(
+    level=logging.DEBUG,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(LOG_FILE, encoding="utf-8"),
+        logging.StreamHandler(sys.stdout),
+    ],
+)
+log = logging.getLogger(__name__)
+
+DARK = {
+    "bg":            "#1a1a2e",
+    "bg2":           "#16213e",
+    "bg3":           "#0f3460",
+    "accent":        "#e94560",
+    "accent2":       "#533483",
+    "text":          "#eaeaea",
+    "text_dim":      "#888899",
+    "highlight":     "#2a2a4e",
+    "select":        "#e94560",
+    "border":        "#2a2a4e",
+    "green":         "#4ecca3",
+    "slider_trough": "#2a2a4e",
+}
+
+DEFAULT_SETTINGS = {
+    "volume":        0.7,
+    "window_width":  1100,
+    "window_height": 720,
+    "window_x":      100,
+    "window_y":      80,
+    "last_playlist": "default",
+    "loop_mode":     "none", 
+    "shuffle":       False,
+    "theme":         "dark",
+    "last_position": 0,
+    "last_song":     "",
+}
+
+
+def ensure_dirs() -> None:
+    for d in (MUSIC_DIR, PLAYLIST_DIR, ASSETS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+    log.info("Directories verified.")
+
+
+def fmt_time(seconds: float) -> str:
+    if seconds < 0:
+        seconds = 0
+    m, s = divmod(int(seconds), 60)
+    return f"{m}:{s:02d}"
+
+
+def load_json(path: Path, default):
+    try:
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        log.warning(f"Could not load {path}: {e}")
+    return default
+
+
+def save_json(path: Path, data) -> bool:
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+        return True
+    except Exception as e:
+        log.error(f"Could not save {path}: {e}")
+        return False
+
+
+def get_mp3_meta(filepath: str) -> dict:
+    meta = {
+        "title":    Path(filepath).stem,
+        "artist":   "",
+        "album":    "",
+        "duration": 0.0,
+        "year":     "",
+        "cover":    None,
+    }
+    if not MUTAGEN_AVAILABLE:
+        return meta
+    try:
+        audio = MP3(filepath)
+        meta["duration"] = audio.info.length
+        tags = audio.tags
+        if tags:
+            if TIT2 in tags and tags[TIT2].text:
+                meta["title"] = str(tags[TIT2].text[0]).strip() or meta["title"]
+            if TPE1 in tags and tags[TPE1].text:
+                meta["artist"] = str(tags[TPE1].text[0]).strip() or meta["artist"]
+            if TALB in tags and tags[TALB].text:
+                meta["album"] = str(tags[TALB].text[0]).strip() or meta["album"]
+            if TDRC in tags and tags[TDRC].text:
+                meta["year"] = str(tags[TDRC].text[0]).strip()
+            for k in tags.keys():
+                if k.startswith("APIC"):
+                    meta["cover"] = tags[k].data
+                    break
+    except MutagenError as e:
+        log.warning(f"Mutagen error on {filepath}: {e}")
+    except Exception as e:
+        log.warning(f"Metadata error on {filepath}: {e}")
+    return meta
+
+class LibraryManager:
+    def __init__(self):
+        self._songs: dict[str, dict] = {}
+        self._load()
+
+    def scan(self) -> None:
+        existing = set(self._songs.keys())
+        found: set[str] = set()
+        for f in MUSIC_DIR.rglob("*.mp3"):
+            fp = str(f)
+            found.add(fp)
+            if fp not in self._songs:
+                meta = get_mp3_meta(fp)
+                meta["filepath"] = fp
+                meta["date_added"] = time.time()
+                self._songs[fp] = meta
+                log.debug(f"Added to library: {fp}")
+        for fp in existing - found:
+            del self._songs[fp]
+            log.debug(f"Removed from library: {fp}")
+        self._save()
+
+    def add_file(self, src_path: str) -> str | None:
+        try:
+            dst = MUSIC_DIR / Path(src_path).name
+            counter = 1
+            while dst.exists():
+                stem = Path(src_path).stem
+                dst = MUSIC_DIR / f"{stem}_{counter}.mp3"
+                counter += 1
+            shutil.copy2(src_path, dst)
+            fp = str(dst)
+            meta = get_mp3_meta(fp)
+            meta["filepath"] = fp
+            meta["date_added"] = time.time()
+            self._songs[fp] = meta
+            self._save()
+            log.info(f"Imported: {fp}")
+            return fp
+        except Exception as e:
+            log.error(f"Failed to add {src_path}: {e}")
+            return None
+
+    def songs(self) -> list[dict]:
+        return list(self._songs.values())
+
+    def get(self, filepath: str) -> dict | None:
+        return self._songs.get(filepath)
+
+    def search(self, query: str) -> list[dict]:
+        q = query.lower()
+        return [
+            s for s in self._songs.values()
+            if q in s.get("title", "").lower()
+            or q in s.get("artist", "").lower()
+            or q in s.get("album", "").lower()
+        ]
+
+    def remove(self, filepath: str) -> None:
+        self._songs.pop(filepath, None)
+        self._save()
+
+    def _load(self) -> None:
+        data = load_json(LIBRARY_FILE, {})
+        self._songs = {fp: meta for fp, meta in data.items() if os.path.isfile(fp)}
+
+    def _save(self) -> None:
+        serialisable = {}
+        for fp, meta in self._songs.items():
+            m = dict(meta)
+            m.pop("cover", None)
+            serialisable[fp] = m
+        save_json(LIBRARY_FILE, serialisable)
+
+
+class PlaylistManager:
+    def __init__(self):
+        self._playlists: dict[str, list[str]] = {}
+        self._load_all()
+
+    def names(self) -> list[str]:
+        return sorted(self._playlists.keys())
+
+    def songs(self, name: str) -> list[str]:
+        return list(self._playlists.get(name, []))
+
+    def create(self, name: str) -> bool:
+        if name in self._playlists:
+            return False
+        self._playlists[name] = []
+        self._save(name)
+        return True
+
+    def rename(self, old: str, new: str) -> bool:
+        if old not in self._playlists or new in self._playlists:
+            return False
+        self._playlists[new] = self._playlists.pop(old)
+        old_file = PLAYLIST_DIR / f"{old}.json"
+        if old_file.exists():
+            old_file.unlink()
+        self._save(new)
+        return True
+
+    def delete(self, name: str) -> bool:
+        if name not in self._playlists:
+            return False
+        del self._playlists[name]
+        f = PLAYLIST_DIR / f"{name}.json"
+        if f.exists():
+            f.unlink()
+        return True
+
+    def add_song(self, playlist: str, filepath: str) -> None:
+        if playlist not in self._playlists:
+            self._playlists[playlist] = []
+        if filepath not in self._playlists[playlist]:
+            self._playlists[playlist].append(filepath)
+            self._save(playlist)
+
+    def remove_song(self, playlist: str, filepath: str) -> None:
+        if playlist in self._playlists:
+            try:
+                self._playlists[playlist].remove(filepath)
+                self._save(playlist)
+            except ValueError:
+                pass
+
+    def reorder(self, playlist: str, songs: list[str]) -> None:
+        if playlist in self._playlists:
+            self._playlists[playlist] = songs
+            self._save(playlist)
+
+    def _load_all(self) -> None:
+        for f in PLAYLIST_DIR.glob("*.json"):
+            data = load_json(f, [])
+            self._playlists[f.stem] = data if isinstance(data, list) else []
+        if not self._playlists:
+            self._playlists["default"] = []
+            self._save("default")
+
+    def _save(self, name: str) -> None:
+        save_json(PLAYLIST_DIR / f"{name}.json", self._playlists.get(name, []))
+
+
+class AudioEngine:
+    """Thin wrapper around pygame.mixer. Initialises pygame on first load()."""
+
+    def __init__(self):
+        self._loaded:     str | None = None
+        self._duration:   float = 0.0
+        self._playing:    bool  = False
+        self._paused:     bool  = False
+        self._start_time: float = 0.0
+        self._pause_pos:  float = 0.0
+        self._ready:      bool  = False
+
+        if not PYGAME_AVAILABLE:
+            log.error("pygame not installed – audio disabled.")
+
+    def _ensure_init(self) -> bool:
+        """Initialise pygame.mixer exactly once. Returns True if ready."""
+        if self._ready:
+            return True
+        if not PYGAME_AVAILABLE:
+            return False
+        try:
+            pygame.mixer.pre_init(44100, -16, 2, 2048)
+            pygame.mixer.init()
+            self._ready = True
+            log.info("pygame.mixer initialised.")
+            return True
+        except Exception as e:
+            log.error(f"Audio init failed: {e}")
+            return False
+
+    def load(self, filepath: str, duration: float = 0.0) -> bool:
+        if not self._ensure_init():
+            return False
+        self.stop()
+        try:
+            pygame.mixer.music.load(filepath)
+            self._loaded   = filepath
+            self._duration = duration
+            return True
+        except Exception as e:
+            log.error(f"Load error ({filepath}): {e}")
+            return False
+
+    def play(self, start_pos: float = 0.0) -> None:
+        if not self._loaded or not self._ready:
+            return
+        try:
+            pygame.mixer.music.play(start=start_pos)
+            self._start_time = time.time() - start_pos
+            self._pause_pos  = 0.0
+            self._playing    = True
+            self._paused     = False
+        except Exception as e:
+            log.error(f"Play error: {e}")
+
+    def pause(self) -> None:
+        if self._playing and not self._paused and self._ready:
+            pygame.mixer.music.pause()
+            self._pause_pos = self.position
+            self._paused = True
+
+    def resume(self) -> None:
+        if self._paused and self._ready:
+            pygame.mixer.music.unpause()
+            self._start_time = time.time() - self._pause_pos
+            self._paused = False
+
+    def stop(self) -> None:
+        if self._ready:
+            try:
+                pygame.mixer.music.stop()
+            except Exception:
+                pass
+        self._playing   = False
+        self._paused    = False
+        self._pause_pos = 0.0
+        self._loaded    = None
+
+    def seek(self, pos: float) -> None:
+        if not self._loaded or not self._ready:
+            return
+        try:
+            pygame.mixer.music.play(start=pos)
+            self._start_time = time.time() - pos
+            self._pause_pos  = 0.0
+            self._playing    = True
+            self._paused     = False
+        except Exception as e:
+            log.error(f"Seek error: {e}")
+
+    def set_volume(self, vol: float) -> None:
+        if not self._ready:
+            return
+        try:
+            pygame.mixer.music.set_volume(max(0.0, min(1.0, vol)))
+        except Exception:
+            pass
+
+    def is_busy(self) -> bool:
+        if not self._ready:
+            return False
+        try:
+            return pygame.mixer.music.get_busy()
+        except Exception:
+            return False
+
+    @property
+    def position(self) -> float:
+        if self._paused:
+            return self._pause_pos
+        if self._playing and self.is_busy():
+            elapsed = time.time() - self._start_time
+            return max(0.0, elapsed)
+        return 0.0
+
+    @property
+    def duration(self) -> float:
+        return self._duration
+
+    @property
+    def is_playing(self) -> bool:
+        return self._playing and not self._paused and self.is_busy()
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def quit(self) -> None:
+        self.stop()
+        if self._ready and PYGAME_AVAILABLE:
+            try:
+                pygame.mixer.quit()
+            except Exception:
+                pass
+        self._ready = False
+
+class Tooltip:
+    def __init__(self, widget, text: str):
+        self._widget = widget
+        self._text   = text
+        self._win    = None
+        widget.bind("<Enter>", self._show)
+        widget.bind("<Leave>", self._hide)
+
+    def _show(self, _event=None):
+        x = self._widget.winfo_rootx() + 20
+        y = self._widget.winfo_rooty() + self._widget.winfo_height() + 4
+        self._win = tw = tk.Toplevel(self._widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_geometry(f"+{x}+{y}")
+        tk.Label(tw, text=self._text,
+                 bg="#333355", fg="#ffffff",
+                 font=("Segoe UI", 9), padx=6, pady=3,
+                 relief="flat").pack()
+
+    def _hide(self, _event=None):
+        if self._win:
+            self._win.destroy()
+            self._win = None
+
+
+class MusicPlayerApp(tk.Tk):
+
+    def __init__(self):
+        super().__init__()
+
+        ensure_dirs()
+        self._settings = load_json(SETTINGS_FILE, {})
+        for k, v in DEFAULT_SETTINGS.items():
+            self._settings.setdefault(k, v)
+
+        self._library   = LibraryManager()
+        self._playlists = PlaylistManager()
+        self._audio     = AudioEngine()
+
+        self._current_playlist: str  = self._settings.get("last_playlist", "default")
+        self._queue:            list[str] = []
+        self._queue_index:      int  = -1
+        self._loop_mode:        str  = self._settings.get("loop_mode", "none")
+        self._shuffle:          bool = self._settings.get("shuffle", False)
+        self._volume:           float = self._settings.get("volume", 0.7)
+        self._seeking:          bool = False
+        self._was_busy:         bool = False   # tracks pygame busy state for end-detect
+        self._search_query:     str  = ""
+        self._sort_col:         str  = "title"
+        self._sort_rev:         bool = False
+        self._cover_photo:      tk.PhotoImage | None = None
+        self._playlist_loop = False
+
+        self.title("Music Player")
+        w = self._settings["window_width"]
+        h = self._settings["window_height"]
+        x = self._settings["window_x"]
+        y = self._settings["window_y"]
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(820, 560)
+        self.configure(bg=DARK["bg"])
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        self._style_ttk()
+        self._build_menu()
+        self._build_layout()
+        self._bind_keys()
+
+        # Set volume on engine (mixer may not be ready yet; will be set again on first play)
+        self._volume_pending = self._volume
+
+        self._update_loop()
+        self.after(0, self._post_init)
+        log.info("Application started.")
+
+    def _post_init(self):
+        def _bg():
+            self._library.scan()
+            self.after(0, self._refresh_library)
+            self.after(0, self._refresh_playlists)
+            self.after(0, lambda: self._select_playlist(self._current_playlist))
+            self.after(0, lambda: self._vol_var.set(int(self._volume * 100)))
+        threading.Thread(target=_bg, daemon=True).start()
+
+    # ── TTK Styling ────────────────────────────────────────────────────────
+
+    def _style_ttk(self) -> None:
+        st = ttk.Style(self)
+        st.theme_use("clam")
+        C = DARK
+        st.configure("TFrame",    background=C["bg"])
+        st.configure("TLabel",    background=C["bg"], foreground=C["text"],
+                     font=("Segoe UI", 10))
+        st.configure("TButton",   background=C["bg3"], foreground=C["text"],
+                     font=("Segoe UI", 10), relief="flat", borderwidth=0)
+        st.map("TButton",
+               background=[("active", C["accent"]), ("pressed", C["accent2"])],
+               foreground=[("active", "#ffffff")])
+        st.configure("Accent.TButton", background=C["accent"], foreground="#ffffff",
+                     font=("Segoe UI", 11, "bold"), relief="flat", borderwidth=0)
+        st.map("Accent.TButton",
+               background=[("active", C["accent2"]), ("pressed", C["accent2"])])
+        st.configure("TEntry",    fieldbackground=C["bg2"], foreground=C["text"],
+                     insertcolor=C["text"], font=("Segoe UI", 10),
+                     bordercolor=C["border"], relief="flat")
+        st.configure("TCombobox", fieldbackground=C["bg2"], foreground=C["text"],
+                     background=C["bg3"], font=("Segoe UI", 10))
+        st.configure("Treeview",  background=C["bg2"], foreground=C["text"],
+                     fieldbackground=C["bg2"], font=("Segoe UI", 10),
+                     rowheight=26, borderwidth=0)
+        st.configure("Treeview.Heading",
+                     background=C["bg3"], foreground=C["text_dim"],
+                     font=("Segoe UI", 9, "bold"), relief="flat", borderwidth=0)
+        st.map("Treeview",
+               background=[("selected", C["accent"])],
+               foreground=[("selected", "#ffffff")])
+        st.configure("Horizontal.TScale",
+                     background=C["bg"], troughcolor=C["slider_trough"],
+                     sliderlength=14, sliderrelief="flat")
+        st.configure("TScrollbar", background=C["bg2"], troughcolor=C["bg"],
+                     arrowcolor=C["text_dim"], relief="flat", borderwidth=0)
+        st.configure("TSeparator", background=C["border"])
+        st.configure("TNotebook",  background=C["bg"], borderwidth=0)
+        st.configure("TNotebook.Tab",
+                     background=C["bg3"], foreground=C["text_dim"],
+                     font=("Segoe UI", 10), padding=(12, 5))
+        st.map("TNotebook.Tab",
+               background=[("selected", C["accent"])],
+               foreground=[("selected", "#ffffff")])
+
+    # ── Menu ───────────────────────────────────────────────────────────────
+
+    def _build_menu(self) -> None:
+        mb = tk.Menu(self, bg=DARK["bg2"], fg=DARK["text"],
+                     activebackground=DARK["accent"], activeforeground="#fff",
+                     relief="flat", borderwidth=0)
+        self.configure(menu=mb)
+
+        def _menu(label, items):
+            m = tk.Menu(mb, tearoff=0, bg=DARK["bg2"], fg=DARK["text"],
+                        activebackground=DARK["accent"], activeforeground="#fff")
+            mb.add_cascade(label=label, menu=m)
+            for item in items:
+                if item is None:
+                    m.add_separator()
+                else:
+                    lbl, acc, cmd = item
+                    kw = {"label": lbl, "command": cmd}
+                    if acc:
+                        kw["accelerator"] = acc
+                    m.add_command(**kw)
+
+        _menu("File", [
+            ("Add Songs…",   "Ctrl+O", self._cmd_add_songs),
+            ("Scan Library", "",       self._cmd_scan),
+            None,
+            ("Exit",         "Ctrl+Q", self._on_close),
+        ])
+        _menu("Playlist", [
+            ("New Playlist…",    "", self._cmd_new_playlist),
+            ("Rename Playlist…", "", self._cmd_rename_playlist),
+            ("Delete Playlist",  "", self._cmd_delete_playlist),
+        ])
+        _menu("Help", [
+            ("Keyboard Shortcuts", "", self._show_shortcuts),
+            ("About",              "", self._show_about),
+        ])
+
+    # ── Layout ─────────────────────────────────────────────────────────────
+
+    def _build_layout(self) -> None:
+        C = DARK
+
+        # Toolbar
+        toolbar = tk.Frame(self, bg=C["bg3"], height=46)
+        toolbar.pack(side="top", fill="x")
+        toolbar.pack_propagate(False)
+        self._mk_toolbtn(toolbar, "➕ Add Songs",    self._cmd_add_songs,   "Ctrl+O")
+        self._mk_toolbtn(toolbar, "🔄 Scan Library", self._cmd_scan,         "")
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=4, pady=6)
+        self._mk_toolbtn(toolbar, "📂 New Playlist", self._cmd_new_playlist, "")
+
+        # Status bar
+        self._status_var = tk.StringVar(value="Ready")
+        tk.Label(self, textvariable=self._status_var,
+                 bg=C["bg2"], fg=C["text_dim"],
+                 font=("Segoe UI", 9), anchor="w", padx=10, pady=4
+                 ).pack(side="bottom", fill="x")
+
+        # Now-playing panel (above content, below toolbar)
+        self._build_now_playing()
+
+        # Content area
+        content = tk.Frame(self, bg=C["bg"])
+        content.pack(side="top", fill="both", expand=True)
+
+        self._build_playlist_panel(content)
+        ttk.Separator(content, orient="vertical").pack(side="left", fill="y")
+        self._build_tabs(content)
+
+    def _mk_toolbtn(self, parent, text: str, cmd, tip: str) -> ttk.Button:
+        btn = ttk.Button(parent, text=text, command=cmd, style="TButton")
+        btn.pack(side="left", padx=4, pady=6)
+        if tip:
+            Tooltip(btn, tip)
+        return btn
+
+    # ── Playlist Panel ─────────────────────────────────────────────────────
+
+    def _build_playlist_panel(self, parent) -> None:
+        C = DARK
+        frame = tk.Frame(parent, bg=C["bg2"], width=200)
+        frame.pack(side="left", fill="y")
+        frame.pack_propagate(False)
+
+        tk.Label(frame, text="PLAYLISTS", bg=C["bg2"], fg=C["text_dim"],
+                 font=("Segoe UI", 9, "bold"), anchor="w",
+                 padx=12, pady=8).pack(fill="x")
+
+        lf = tk.Frame(frame, bg=C["bg2"])
+        lf.pack(fill="both", expand=True, padx=4)
+        sb = ttk.Scrollbar(lf)
+        sb.pack(side="right", fill="y")
+        self._pl_listbox = tk.Listbox(
+            lf, bg=C["bg2"], fg=C["text"],
+            selectbackground=C["accent"], selectforeground="#fff",
+            font=("Segoe UI", 10), relief="flat", borderwidth=0,
+            activestyle="none", yscrollcommand=sb.set,
+        )
+        self._pl_listbox.pack(fill="both", expand=True)
+        sb.configure(command=self._pl_listbox.yview)
+        self._pl_listbox.bind("<<ListboxSelect>>", self._on_playlist_select)
+        self._pl_listbox.bind("<Double-1>", self._on_playlist_double_click)
+        self._pl_listbox.bind("<Button-3>", self._on_playlist_right_click)
+
+        btn_frame = tk.Frame(frame, bg=C["bg2"])
+        btn_frame.pack(fill="x", padx=8, pady=6)
+        for txt, cmd in [("＋", self._cmd_new_playlist),
+                          ("✏", self._cmd_rename_playlist),
+                          ("✕", self._cmd_delete_playlist)]:
+            tk.Button(btn_frame, text=txt, bg=C["bg3"], fg=C["text"],
+                      font=("Segoe UI", 11), relief="flat", bd=0,
+                      activebackground=C["accent"], activeforeground="#fff",
+                      width=3, command=cmd).pack(side="left", padx=2)
+
+    # ── Tabs ───────────────────────────────────────────────────────────────
+
+    def _build_tabs(self, parent) -> None:
+        self._notebook = ttk.Notebook(parent)
+        self._notebook.pack(side="left", fill="both", expand=True)
+
+        lib_tab = tk.Frame(self._notebook, bg=DARK["bg"])
+        self._notebook.add(lib_tab, text=" 🎵 Library ")
+        self._build_library_tab(lib_tab)
+
+        pl_tab = tk.Frame(self._notebook, bg=DARK["bg"])
+        self._notebook.add(pl_tab, text=" 📋 Playlist ")
+        self._build_playlist_tab(pl_tab)
+
+    # ── Library Tab ────────────────────────────────────────────────────────
+
+    def _build_library_tab(self, parent) -> None:
+        C = DARK
+
+        search_frame = tk.Frame(parent, bg=C["bg"], pady=6, padx=8)
+        search_frame.pack(fill="x")
+        tk.Label(search_frame, text="🔍", bg=C["bg"], fg=C["text_dim"],
+                 font=("Segoe UI", 11)).pack(side="left", padx=(0, 4))
+        self._search_var = tk.StringVar()
+        self._search_var.trace_add("write", self._on_search)
+        search_entry = ttk.Entry(search_frame, textvariable=self._search_var,
+                                 font=("Segoe UI", 10))
+        search_entry.pack(side="left", fill="x", expand=True)
+        self._search_placeholder = "Search songs…"
+        search_entry.insert(0, self._search_placeholder)
+        search_entry.bind("<FocusIn>",
+            lambda e: search_entry.delete(0, "end")
+            if search_entry.get() == self._search_placeholder else None)
+        search_entry.bind("<FocusOut>",
+            lambda e: (search_entry.insert(0, self._search_placeholder)
+                       if not search_entry.get() else None))
+
+        cols = ("title", "artist", "album", "duration", "date_added")
+        self._lib_tree = ttk.Treeview(parent, columns=cols, show="headings",
+                                       selectmode="extended")
+        hdrs = {
+            "title":      ("Title",    240),
+            "artist":     ("Artist",   160),
+            "album":      ("Album",    160),
+            "duration":   ("Duration",  70),
+            "date_added": ("Added",    120),
+        }
+        for col, (lbl, w) in hdrs.items():
+            self._lib_tree.heading(col, text=lbl,
+                                   command=lambda c=col: self._sort_library(c))
+            self._lib_tree.column(col, width=w, minwidth=40, anchor="w")
+
+        vsb = ttk.Scrollbar(parent, orient="vertical",   command=self._lib_tree.yview)
+        hsb = ttk.Scrollbar(parent, orient="horizontal", command=self._lib_tree.xview)
+        self._lib_tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        hsb.pack(side="bottom", fill="x")
+        vsb.pack(side="right",  fill="y")
+        self._lib_tree.pack(side="left", fill="both", expand=True)
+
+        self._lib_tree.bind("<Double-1>", self._on_lib_double_click)
+        self._lib_tree.bind("<Return>",   self._on_lib_double_click)
+        self._lib_tree.bind("<Button-3>", self._on_lib_right_click)
+
+    # ── Playlist Songs Tab ─────────────────────────────────────────────────
+
+    def _build_playlist_tab(self, parent) -> None:
+        C = DARK
+
+        hdr_frame = tk.Frame(parent, bg=C["bg"])
+        hdr_frame.pack(fill="x", pady=(6, 2), padx=8)
+        self._pl_name_label = tk.Label(
+            hdr_frame, text="", bg=C["bg"], fg=C["text"],
+            font=("Segoe UI", 12, "bold"), anchor="w")
+        self._pl_name_label.pack(side="left", fill="x", expand=True)
+
+        btn_frame = tk.Frame(hdr_frame, bg=C["bg"])
+        btn_frame.pack(side="right")
+        for txt, cmd in [("▲ Up",     self._cmd_song_up),
+                          ("▼ Down",   self._cmd_song_down),
+                          ("✕ Remove", self._cmd_remove_from_playlist)]:
+            tk.Button(btn_frame, text=txt, bg=C["bg3"], fg=C["text"],
+                      font=("Segoe UI", 9), relief="flat", bd=0,
+                      activebackground=C["accent"], activeforeground="#fff",
+                      padx=6, pady=2, command=cmd).pack(side="left", padx=2)
+
+        cols = ("title", "artist", "duration")
+        self._pl_tree = ttk.Treeview(parent, columns=cols, show="headings", selectmode="extended")
+        for col, (lbl, w) in [("title",    ("Title",    300)),
+                                ("artist",   ("Artist",   180)),
+                                ("duration", ("Duration",  70))]:
+            self._pl_tree.heading(col, text=lbl)
+            self._pl_tree.column(col, width=w, minwidth=40, anchor="w")
+
+        vsb = ttk.Scrollbar(parent, orient="vertical", command=self._pl_tree.yview)
+        self._pl_tree.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        self._pl_tree.pack(side="left", fill="both", expand=True)
+
+        self._pl_tree.bind("<Double-1>", self._on_pl_double_click)
+        self._pl_tree.bind("<Button-3>", self._on_pl_right_click)
+
+    def _build_now_playing(self) -> None:
+        C = DARK
+        panel = tk.Frame(self, bg=C["bg2"])
+        panel.pack(side="bottom", fill="x")
+
+        top_row = tk.Frame(panel, bg=C["bg2"])
+        top_row.pack(fill="x", padx=12, pady=(10, 4))
+
+        # Cover art
+        self._cover_label = tk.Label(top_row, bg=C["bg2"])
+        self._cover_label.pack(side="left", padx=(0, 12))
+
+        meta_frame = tk.Frame(top_row, bg=C["bg2"])
+        meta_frame.pack(side="left", fill="x", expand=True)
+
+        self._title_var  = tk.StringVar(value="No song playing")
+        self._artist_var = tk.StringVar(value="")
+        self._album_var  = tk.StringVar(value="")
+
+        tk.Label(
+            meta_frame,
+            textvariable=self._title_var,
+            bg=C["bg2"],
+            fg=C["text"],
+            font=("Segoe UI", 13, "bold"),
+            anchor="w"
+        ).pack(fill="x")
+
+        tk.Label(
+            meta_frame,
+            textvariable=self._artist_var,
+            bg=C["bg2"],
+            fg=C["text_dim"],
+            font=("Segoe UI", 10),
+            anchor="w"
+        ).pack(fill="x")
+
+        tk.Label(
+            meta_frame,
+            textvariable=self._album_var,
+            bg=C["bg2"],
+            fg=C["text_dim"],
+            font=("Segoe UI", 9),
+            anchor="w"
+        ).pack(fill="x")
+
+        vol_frame = tk.Frame(top_row, bg=C["bg2"])
+        vol_frame.pack(side="right", padx=(12, 0))
+        tk.Label(vol_frame, text="🔊", bg=C["bg2"], fg=C["text_dim"],
+                 font=("Segoe UI", 11)).pack(side="left", padx=(0, 4))
+        self._vol_var = tk.IntVar(value=70)
+        ttk.Scale(vol_frame, from_=0, to=100, orient="horizontal",
+                  variable=self._vol_var, length=110,
+                  command=self._on_volume_change).pack(side="left")
+        self._vol_label = tk.Label(vol_frame, text="70%", width=4,
+                                   bg=C["bg2"], fg=C["text_dim"],
+                                   font=("Segoe UI", 9))
+        self._vol_label.pack(side="left", padx=4)
+
+        # Progress bar
+        prog_frame = tk.Frame(panel, bg=C["bg2"])
+        prog_frame.pack(fill="x", padx=12, pady=(0, 4))
+        self._elapsed_var   = tk.StringVar(value="0:00")
+        self._remaining_var = tk.StringVar(value="0:00")
+        tk.Label(prog_frame, textvariable=self._elapsed_var,
+                 bg=C["bg2"], fg=C["text_dim"], font=("Segoe UI", 9),
+                 width=5).pack(side="left")
+        self._progress_var = tk.DoubleVar(value=0)
+        self._progress_bar = ttk.Scale(
+            prog_frame, from_=0, to=100, orient="horizontal",
+            variable=self._progress_var, length=300,
+            command=self._on_seek_drag,
+        )
+        self._progress_bar.pack(side="left", fill="x", expand=True, padx=6)
+        self._progress_bar.bind("<ButtonPress-1>",   self._on_seek_press)
+        self._progress_bar.bind("<ButtonRelease-1>", self._on_seek_release)
+        tk.Label(prog_frame, textvariable=self._remaining_var,
+                 bg=C["bg2"], fg=C["text_dim"], font=("Segoe UI", 9),
+                 width=5).pack(side="right")
+
+        # Transport controls
+        ctrl = tk.Frame(panel, bg=C["bg2"])
+        ctrl.pack(pady=(0, 10))
+        btn_cfg = dict(bg=C["bg2"], fg=C["text"], font=("Segoe UI", 14),
+                       relief="flat", bd=0, width=3, padx=4,
+                       activebackground=C["bg2"], activeforeground=C["accent"])
+
+        self._shuffle_btn = tk.Button(ctrl, text="⇀",
+                                      command=self._toggle_shuffle, **btn_cfg)
+        self._shuffle_btn.pack(side="left", padx=2)
+        Tooltip(self._shuffle_btn, "Shuffle (S)")
+
+        tk.Button(ctrl, text="⏮", command=self._cmd_prev, **btn_cfg).pack(side="left", padx=2)
+
+        self._play_btn = tk.Button(ctrl, text="▶", command=self._cmd_play_pause,
+                                   bg=C["accent"], fg="#fff",
+                                   font=("Segoe UI", 16, "bold"),
+                                   relief="flat", bd=0, width=3, padx=6,
+                                   activebackground=C["accent2"],
+                                   activeforeground="#fff")
+        self._play_btn.pack(side="left", padx=4)
+        Tooltip(self._play_btn, "Play / Pause (Space)")
+
+        tk.Button(ctrl, text="⏹", command=self._cmd_stop, **btn_cfg).pack(side="left", padx=2)
+        tk.Button(ctrl, text="⏭", command=self._cmd_next, **btn_cfg).pack(side="left", padx=2)
+
+        self._loop_btn = tk.Button(ctrl, text="⇌", command=self._cycle_loop, **btn_cfg)
+        self._loop_btn.pack(side="left", padx=2)
+        Tooltip(self._loop_btn, "Loop mode (L)")
+
+        self._update_mode_buttons()
+
+    def _refresh_library(self, songs: list[dict] | None = None) -> None:
+        if songs is None:
+            songs = self._library.songs()
+        rev = self._sort_rev
+        col = self._sort_col
+        if col == "duration":
+            songs = sorted(songs, key=lambda s: s.get("duration", 0), reverse=rev)
+        elif col == "date_added":
+            songs = sorted(songs, key=lambda s: s.get("date_added", 0), reverse=rev)
+        else:
+            songs = sorted(songs, key=lambda s: s.get(col, "").lower(), reverse=rev)
+
+        self._lib_tree.delete(*self._lib_tree.get_children())
+        for s in songs:
+            self._lib_tree.insert("", "end", iid=s["filepath"],
+                values=(
+                    s.get("title", ""),
+                    s.get("artist", ""),
+                    s.get("album", ""),
+                    fmt_time(s.get("duration", 0)),
+                    time.strftime("%Y-%m-%d", time.localtime(s.get("date_added", 0))),
+                ))
+
+    def _sort_library(self, col: str) -> None:
+        if self._sort_col == col:
+            self._sort_rev = not self._sort_rev
+        else:
+            self._sort_col = col
+            self._sort_rev = False
+        q = self._search_var.get()
+        if q and q != self._search_placeholder:
+            self._refresh_library(self._library.search(q))
+        else:
+            self._refresh_library()
+
+    def _refresh_playlists(self) -> None:
+        self._pl_listbox.delete(0, "end")
+        for name in self._playlists.names():
+            self._pl_listbox.insert("end", f" {name}")
+
+    def _select_playlist(self, name: str) -> None:
+        names = self._playlists.names()
+        if name not in names:
+            name = names[0] if names else "default"
+        self._current_playlist = name
+        self._pl_name_label.configure(text=f"📋  {name}")
+        idx = names.index(name)
+        self._pl_listbox.selection_clear(0, "end")
+        self._pl_listbox.selection_set(idx)
+        self._pl_listbox.see(idx)
+        self._refresh_playlist_songs()
+        self._build_queue_from_playlist()
+
+    def _on_playlist_double_click(self, event) -> None:
+        sel = self._pl_listbox.curselection()
+        if not sel:
+            return
+
+        name = self._pl_listbox.get(sel[0]).strip()
+        self._select_playlist(name)
+
+        songs = self._playlists.songs(name)
+        if not songs:
+            return
+
+        self._build_queue_from_playlist(songs[0])
+        self._play_index(0)
+
+    def _refresh_playlist_songs(self) -> None:
+        self._pl_tree.delete(*self._pl_tree.get_children())
+        for fp in self._playlists.songs(self._current_playlist):
+            meta = self._library.get(fp) or get_mp3_meta(fp)
+            self._pl_tree.insert("", "end", iid=fp,
+                values=(meta.get("title", Path(fp).stem),
+                        meta.get("artist", ""),
+                        fmt_time(meta.get("duration", 0))))
+
+    def _update_now_playing(self, meta: dict) -> None:
+        self._title_var.set(meta.get("title", "Unknown"))
+        artist = meta.get("artist", "").strip()
+        album = meta.get("album", "").strip()
+        self._artist_var.set(artist)
+        self._album_var.set(album)
+        self.title(f"Music Player  —  {meta.get('title', '')}")
+        dur = meta.get("duration", 0)
+        self._status_var.set(
+            f"Now playing: {meta.get('title', '')}  •  {meta.get('artist', '')}  "
+            f"•  {fmt_time(dur)}"
+        )
+
+    # ── Playback ───────────────────────────────────────────────────────────
+
+    def _play_file(self, filepath: str) -> None:
+        if not os.path.isfile(filepath):
+            messagebox.showerror("File Not Found", f"Cannot find:\n{filepath}")
+            return
+        meta = self._library.get(filepath) or get_mp3_meta(filepath)
+        ok = self._audio.load(filepath, meta.get("duration", 0.0))
+        if not ok:
+            messagebox.showerror("Playback Error",
+                                 f"Cannot play:\n{Path(filepath).name}\n\n"
+                                 "Ensure pygame is installed:  pip install pygame")
+            return
+        # Apply pending volume now that mixer is ready
+        self._audio.set_volume(self._volume)
+        self._audio.play()
+        self._was_busy = True
+        self._update_now_playing(meta)
+        self._play_btn.configure(text="⏸")
+        self._highlight_playing(filepath)
+
+    def _build_queue_from_playlist(self, start_filepath: str | None = None) -> None:
+        songs = self._playlists.songs(self._current_playlist)
+        if not songs:
+            songs = [s["filepath"] for s in self._library.songs()]
+        self._queue = list(songs)
+        if self._shuffle:
+            random.shuffle(self._queue)
+        if start_filepath and start_filepath in self._queue:
+            self._queue_index = self._queue.index(start_filepath)
+        else:
+            self._queue_index = 0
+
+    def _play_index(self, idx: int) -> None:
+        if not self._queue:
+            return
+        self._queue_index = idx % len(self._queue)
+        self._play_file(self._queue[self._queue_index])
+
+    def _highlight_playing(self, filepath: str) -> None:
+        for tree in (self._lib_tree, self._pl_tree):
+            try:
+                tree.selection_set(filepath)
+                tree.see(filepath)
+            except Exception:
+                pass
+
+    # ── Transport Commands ─────────────────────────────────────────────────
+
+    def _cmd_play_pause(self) -> None:
+        if self._audio.is_paused:
+            self._audio.resume()
+            self._play_btn.configure(text="⏸")
+        elif self._audio.is_playing:
+            self._audio.pause()
+            self._play_btn.configure(text="▶")
+        else:
+            # Nothing loaded yet – pick something to play
+            sel_pl  = self._pl_tree.selection()
+            sel_lib = self._lib_tree.selection()
+            if sel_pl:
+                fp = sel_pl[0]
+                self._build_queue_from_playlist(fp)
+                self._play_file(fp)
+            elif sel_lib:
+                fp = sel_lib[0]
+                self._build_queue_from_playlist(fp)
+                self._play_file(fp)
+            else:
+                self._build_queue_from_playlist()
+                if self._queue:
+                    self._play_index(0)
+
+    def _cmd_stop(self) -> None:
+        self._audio.stop()
+        self._was_busy = False
+        self._play_btn.configure(text="▶")
+        self._progress_var.set(0)
+        self._elapsed_var.set("0:00")
+        self._remaining_var.set("0:00")
+        self._title_var.set("No song playing")
+        self._artist_var.set("")
+        self._album_var.set("")
+        self._status_var.set("Stopped")
+        self.title("Music Player")
+
+    def _cmd_prev(self) -> None:
+        if not self._queue:
+            return
+        if self._audio.position > 3:
+            self._audio.seek(0)
+            return
+        self._play_index(self._queue_index - 1)
+
+    def _cmd_next(self) -> None:
+        if not self._queue:
+            return
+        self._play_index(self._queue_index + 1)
+
+    def _toggle_shuffle(self) -> None:
+        self._shuffle = not self._shuffle
+        self._settings["shuffle"] = self._shuffle
+        self._update_mode_buttons()
+
+    def _cycle_loop(self) -> None:
+        modes = ["none", "one", "all"]
+        self._loop_mode = modes[(modes.index(self._loop_mode) + 1) % len(modes)]
+        self._settings["loop_mode"] = self._loop_mode
+        self._update_mode_buttons()
+
+    def _toggle_playlist_loop(self):
+        self._playlist_loop = not self._playlist_loop
+
+    def _update_mode_buttons(self) -> None:
+        C = DARK
+        self._shuffle_btn.configure(fg=C["accent"] if self._shuffle else C["text"])
+        symbols = {"none": "⇌", "one": "🔂", "all": "🔁"}
+        self._loop_btn.configure(
+            text=symbols.get(self._loop_mode, "⇌"),
+            fg=C["accent"] if self._loop_mode != "none" else C["text"],
+        )
+
+    # ── File / Playlist Commands ───────────────────────────────────────────
+
+    def _cmd_add_songs(self) -> None:
+        files = filedialog.askopenfilenames(
+            title="Add MP3 Files",
+            filetypes=[("MP3 Files", "*.mp3"), ("All Files", "*.*")],
+        )
+        if not files:
+            return
+        added = 0
+        for f in files:
+            new_path = self._library.add_file(f)
+            if new_path:
+                self._playlists.add_song(self._current_playlist, new_path)
+                added += 1
+        self._refresh_library()
+        self._refresh_playlist_songs()
+        self._status_var.set(f"Added {added} song(s).")
+
+    def _cmd_scan(self) -> None:
+        self._status_var.set("Scanning for new songs...")
+    
+        def scan():
+            before = set(self._library._songs.keys())
+    
+            self._library.scan()
+    
+            after = set(self._library._songs.keys())
+            new_songs = len(after - before)
+    
+            self.after(0, self._refresh_library)
+            self.after(0, self._refresh_playlist_songs)
+    
+            self.after(0, lambda: self._status_var.set(
+                f"Scan complete — {new_songs} new song(s) found."
+            ))
+    
+        threading.Thread(target=scan, daemon=True).start()
+
+    def _cmd_new_playlist(self) -> None:
+        name = simpledialog.askstring("New Playlist", "Playlist name:", parent=self)
+        if not name or not name.strip():
+            return
+        name = name.strip()
+        if not self._playlists.create(name):
+            messagebox.showwarning("Duplicate", f'Playlist "{name}" already exists.')
+            return
+        self._refresh_playlists()
+        self._select_playlist(name)
+
+    def _cmd_rename_playlist(self) -> None:
+        name = self._current_playlist
+        new_name = simpledialog.askstring("Rename Playlist",
+                                           f'Rename "{name}" to:',
+                                           initialvalue=name, parent=self)
+        if not new_name or not new_name.strip():
+            return
+        new_name = new_name.strip()
+        if not self._playlists.rename(name, new_name):
+            messagebox.showwarning("Error", "Cannot rename playlist.")
+            return
+        self._refresh_playlists()
+        self._select_playlist(new_name)
+
+    def _cmd_delete_playlist(self) -> None:
+        name = self._current_playlist
+        if not messagebox.askyesno("Delete Playlist", f'Delete playlist "{name}"?'):
+            return
+        self._playlists.delete(name)
+        self._refresh_playlists()
+        names = self._playlists.names()
+        self._select_playlist(names[0] if names else "default")
+
+    def _cmd_add_to_playlist(self) -> None:
+        self._show_playlist_picker()
+
+    def _show_playlist_picker(self):
+        selected_songs = self._lib_tree.selection()
+        if not selected_songs:
+            return
+    
+        win = tk.Toplevel(self)
+        win.title("Select Playlist")
+        win.geometry("250x300")
+        win.configure(bg=DARK["bg"])
+    
+        tk.Label(win, text="Choose playlist:", bg=DARK["bg"], fg=DARK["text"]).pack(pady=10)
+    
+        lb = tk.Listbox(win, bg=DARK["bg2"], fg=DARK["text"])
+        lb.pack(fill="both", expand=True, padx=10, pady=10)
+    
+        playlists = self._playlists.names()
+        for p in playlists:
+            lb.insert("end", p)
+    
+        def add():
+            if not lb.curselection():
+                return
+    
+            playlist = playlists[lb.curselection()[0]]
+    
+            for song in selected_songs:
+                self._playlists.add_song(playlist, song)
+    
+            self._refresh_playlist_songs()
+            win.destroy()
+    
+        tk.Button(win, text="Add", command=add,
+                  bg=DARK["accent"], fg="white").pack(pady=10)
+
+    def _cmd_remove_from_playlist(self) -> None:
+        for fp in self._pl_tree.selection():
+            self._playlists.remove_song(self._current_playlist, fp)
+        self._refresh_playlist_songs()
+
+    def _cmd_remove_from_library(self) -> None:
+        for fp in self._lib_tree.selection():
+            self._library.remove(fp)
+        self._refresh_library()
+
+    def _cmd_song_up(self) -> None:
+        sel = self._pl_tree.selection()
+        if not sel:
+            return
+        fp = sel[0]
+        songs = self._playlists.songs(self._current_playlist)
+        if fp not in songs:
+            return
+        idx = songs.index(fp)
+        if idx == 0:
+            return
+        songs[idx], songs[idx - 1] = songs[idx - 1], songs[idx]
+        self._playlists.reorder(self._current_playlist, songs)
+        self._refresh_playlist_songs()
+        self._pl_tree.selection_set(fp)
+
+    def _cmd_song_down(self) -> None:
+        sel = self._pl_tree.selection()
+        if not sel:
+            return
+        fp = sel[0]
+        songs = self._playlists.songs(self._current_playlist)
+        if fp not in songs:
+            return
+        idx = songs.index(fp)
+        if idx >= len(songs) - 1:
+            return
+        songs[idx], songs[idx + 1] = songs[idx + 1], songs[idx]
+        self._playlists.reorder(self._current_playlist, songs)
+        self._refresh_playlist_songs()
+        self._pl_tree.selection_set(fp)
+
+    # ── Controls ───────────────────────────────────────────────────────────
+
+    def _on_volume_change(self, _val=None) -> None:
+        vol = self._vol_var.get() / 100
+        self._volume = vol
+        self._audio.set_volume(vol)
+        self._vol_label.configure(text=f"{int(vol * 100)}%")
+        self._settings["volume"] = vol
+
+    def _on_seek_press(self, _event) -> None:
+        self._seeking = True
+
+    def _on_seek_drag(self, val) -> None:
+        if not self._seeking:
+            return
+        dur = self._audio.duration
+        if dur > 0:
+            pos = float(val) / 100 * dur
+            self._elapsed_var.set(fmt_time(pos))
+            self._remaining_var.set(fmt_time(dur - pos))
+
+    def _on_seek_release(self, _event) -> None:
+        self._seeking = False
+        dur = self._audio.duration
+        if dur > 0:
+            pos = self._progress_var.get() / 100 * dur
+            self._audio.seek(pos)
+
+    def _on_search(self, *_args) -> None:
+        if not hasattr(self, "_lib_tree"):
+            return
+        q = self._search_var.get()
+        if q == self._search_placeholder or not q:
+            self._refresh_library()
+        else:
+            self._refresh_library(self._library.search(q))
+
+    # ── Event Handlers ─────────────────────────────────────────────────────
+
+    def _on_playlist_select(self, _event) -> None:
+        sel = self._pl_listbox.curselection()
+        if not sel:
+            return
+        name = self._pl_listbox.get(sel[0]).strip()
+        self._select_playlist(name)
+        self._notebook.select(1)
+
+    def _on_playlist_right_click(self, event) -> None:
+        menu = tk.Menu(
+            self,
+            tearoff=0,
+            bg=DARK["bg2"],
+            fg=DARK["text"],
+            activebackground=DARK["accent"],
+            activeforeground="#fff"
+        )
+
+        menu.add_command(label="New Playlist", command=self._cmd_new_playlist)
+        menu.add_command(label="Rename Playlist", command=self._cmd_rename_playlist)
+        menu.add_command(label="Delete Playlist", command=self._cmd_delete_playlist)
+        menu.add_separator()
+
+        # loop toggle (what you asked for)
+        if self._playlist_loop:
+            menu.add_command(label="🔁 Disable Playlist Loop", command=self._toggle_playlist_loop)
+        else:
+            menu.add_command(label="🔁 Enable Playlist Loop", command=self._toggle_playlist_loop)
+
+        # IMPORTANT: actually show the menu
+        menu.tk_popup(event.x_root, event.y_root)
+        menu.grab_release()
+
+    def _on_lib_double_click(self, _event) -> None:
+        sel = self._lib_tree.selection()
+        if not sel:
+            return
+        fp = sel[0]
+        self._build_queue_from_playlist(fp)
+        if fp not in self._queue:
+            self._queue = [fp]
+            self._queue_index = 0
+        self._play_file(fp)
+
+    def _on_lib_right_click(self, event) -> None:
+        iid = self._lib_tree.identify_row(event.y)
+
+        if iid:
+            # only select if not already selected (keeps multi-select)
+            if iid not in self._lib_tree.selection():
+                self._lib_tree.selection_add(iid)
+
+        menu = tk.Menu(self, tearoff=0,
+                       bg=DARK["bg2"], fg=DARK["text"],
+                       activebackground=DARK["accent"], activeforeground="#fff")
+
+        menu.add_command(label="▶ Play", command=self._on_lib_double_click)
+        menu.add_command(label="➕ Add to Playlist", command=self._cmd_add_to_playlist)
+        menu.add_separator()
+        menu.add_command(label="🗑 Remove from Library", command=self._cmd_remove_from_library)
+
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _on_pl_double_click(self, _event=None) -> None:
+        self._play_selected_playlist_song()
+        sel = self._pl_tree.selection()
+        if not sel:
+            return
+        fp = sel[0]
+        self._build_queue_from_playlist(fp)
+        self._play_file(fp)
+
+    def _on_pl_right_click(self, event) -> None:
+        iid = self._pl_tree.identify_row(event.y)
+        if iid:
+            self._pl_tree.selection_set(iid)
+        menu = tk.Menu(self, tearoff=0,
+                       bg=DARK["bg2"], fg=DARK["text"],
+                       activebackground=DARK["accent"], activeforeground="#fff")
+        menu.add_command(label="▶ Play", command=self._play_selected_playlist_song)
+        menu.add_command(label="▲ Move Up",  command=self._cmd_song_up)
+        menu.add_command(label="▼ Move Down", command=self._cmd_song_down)
+        menu.add_separator()
+        menu.add_command(label="✕ Remove",   command=self._cmd_remove_from_playlist)
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def _play_selected_playlist_song(self):
+        sel = self._pl_tree.selection()
+        if not sel:
+            return
+        fp = sel[0]
+        self._build_queue_from_playlist(fp)
+        self._play_file(fp)
+
+    def _bind_keys(self) -> None:
+        self.bind("<space>",         lambda _e: self._cmd_play_pause())
+        self.bind("<Control-o>",     lambda _e: self._cmd_add_songs())
+        self.bind("<Control-q>",     lambda _e: self._on_close())
+        self.bind("<Control-Left>",  lambda _e: self._cmd_prev())
+        self.bind("<Control-Right>", lambda _e: self._cmd_next())
+        self.bind("s",               lambda _e: self._toggle_shuffle())
+        self.bind("l",               lambda _e: self._cycle_loop())
+        self.bind("<Control-period>", lambda _e: self._cmd_stop())
+
+    # ── Update Loop ────────────────────────────────────────────────────────
+
+    def _update_loop(self) -> None:
+        try:
+            self._tick()
+        except Exception as e:
+            log.error(f"Update loop error: {e}")
+        finally:
+            self.after(500, self._update_loop)
+
+    def _tick(self) -> None:
+        is_busy = self._audio.is_busy()
+
+        # Update progress bar while playing and not seeking
+        if is_busy and not self._seeking:
+            pos = self._audio.position
+            dur = self._audio.duration
+            if dur > 0:
+                pct = min(100.0, pos / dur * 100)
+                self._progress_var.set(pct)
+                self._elapsed_var.set(fmt_time(pos))
+                self._remaining_var.set(fmt_time(dur - pos))
+
+        if self._was_busy and not is_busy and not self._audio.is_paused:
+            self._on_song_end()
+
+        self._was_busy = is_busy
+
+    def _on_song_end(self) -> None:
+        if not self._queue:
+            return
+        if self._playlist_loop:
+            next_index = (self._queue_index + 1) % len(self._queue)
+            self._play_index(next_index)
+            return
+        if self._loop_mode == "one":
+            self._play_index(self._queue_index)
+        elif self._loop_mode == "all":
+            self._play_index((self._queue_index + 1) % len(self._queue))
+        else:
+            nxt = self._queue_index + 1
+            if nxt < len(self._queue):
+                self._play_index(nxt)
+            else:
+                self._cmd_stop()
+
+    # ── Dialogs ────────────────────────────────────────────────────────────
+
+    def _show_shortcuts(self) -> None:
+        messagebox.showinfo("Keyboard Shortcuts",
+            "Space            Play / Pause\n"
+            "Ctrl + O         Add Songs\n"
+            "Ctrl + Left      Previous Track\n"
+            "Ctrl + Right     Next Track\n"
+            "Ctrl + .         Stop\n"
+            "S                Toggle Shuffle\n"
+            "L                Cycle Loop Mode\n"
+            "Ctrl + Q         Quit\n"
+            "Double-click     Play Song")
+
+    def _show_about(self) -> None:
+        messagebox.showinfo("About Music Player",
+            "Music Player\n\n"
+            "A full-featured desktop music player\n"
+            "built with Tkinter & pygame.\n\n"
+            "Supports MP3 with metadata, playlists,\n"
+            "search, shuffle, loop, and album art.")
+
+    # ── Close ──────────────────────────────────────────────────────────────
+
+    def _on_close(self) -> None:
+        self._settings["window_width"]  = self.winfo_width()
+        self._settings["window_height"] = self.winfo_height()
+        self._settings["window_x"]      = self.winfo_x()
+        self._settings["window_y"]      = self.winfo_y()
+        self._settings["last_playlist"] = self._current_playlist
+        self._settings["last_position"] = self._audio.position
+        self._settings["last_song"] = (
+            self._queue[self._queue_index]
+            if self._queue and 0 <= self._queue_index < len(self._queue)
+            else ""
+        )
+        save_json(SETTINGS_FILE, self._settings)
+        log.info("Settings saved. Exiting.")
+        self._audio.quit()
+        self.destroy()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+
+def main() -> None:
+    if not PYGAME_AVAILABLE:
+        print("WARNING: pygame not found.  Install with:  pip install pygame")
+    if not MUTAGEN_AVAILABLE:
+        print("WARNING: mutagen not found. Install with:  pip install mutagen")
+    app = MusicPlayerApp()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
